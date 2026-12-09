@@ -1,0 +1,14 @@
+{
+  "name": "whatsapp-video-optimizer-bot",
+  "version": "1.0.0",
+  "description": "Private WhatsApp Cloud API video optimizer bot using FFmpeg for WhatsApp Status forwarding",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js"
+  }
+}
