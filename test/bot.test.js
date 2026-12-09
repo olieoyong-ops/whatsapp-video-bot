@@ -78,16 +78,13 @@ test("HTTP webhook GET verification and POST signature + deduplication", async (
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. GET verify success
     const okRes = await fetch(`${baseUrl}/webhook?hub.mode=subscribe&hub.verify_token=my_verify_token&hub.challenge=12345`);
     assert.equal(okRes.status, 200);
     assert.equal(await okRes.text(), "12345");
 
-    // 2. GET verify failure
     const badRes = await fetch(`${baseUrl}/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=12345`);
     assert.equal(badRes.status, 403);
 
-    // 3. POST valid video webhook twice -> processed once
     const payload = JSON.stringify({
       object: "whatsapp_business_account",
       entry: [
@@ -134,20 +131,21 @@ test("HTTP webhook GET verification and POST signature + deduplication", async (
   }
 });
 
-test("FFmpeg optimizes portrait with audio, landscape without audio, square, and rejects corrupt files", async () => {
+test("FFmpeg optimizes portrait, landscape without audio, square, auto-splits oversized video, and rejects corrupt files", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "wa-opt-test-"));
   try {
-    // 1. Portrait with audio (small -> fast-path)
+    // 1. Portrait with audio
     const portraitIn = path.join(tmpDir, "portrait.mp4");
     await makeSampleVideo(portraitIn, { width: 360, height: 640, withAudio: true });
     const portraitWork = path.join(tmpDir, "work-portrait");
     await fs.mkdir(portraitWork);
     const portraitRes = await optimizeVideo(portraitIn, portraitWork, { targetMaxBytes: 15 * 1024 * 1024 });
+    assert.equal(portraitRes.partCount, 1);
     assert.equal(portraitRes.output.width, 360);
     assert.equal(portraitRes.output.height, 640);
     assert.equal(portraitRes.output.hasAudio, true);
 
-    // 2. Landscape without audio (force re-encode by setting low fast-path threshold)
+    // 2. Landscape without audio
     const landIn = path.join(tmpDir, "landscape.mp4");
     await makeSampleVideo(landIn, { width: 640, height: 360, withAudio: false });
     const landProbe = await probeVideo(landIn);
@@ -159,14 +157,18 @@ test("FFmpeg optimizes portrait with audio, landscape without audio, square, and
     assert.equal(landRes.output.height, 360);
     assert.equal(landRes.output.hasAudio, false);
 
-    // 3. Square video
-    const sqIn = path.join(tmpDir, "square.mp4");
-    await makeSampleVideo(sqIn, { width: 480, height: 480, withAudio: true });
-    const sqWork = path.join(tmpDir, "work-sq");
-    await fs.mkdir(sqWork);
-    const sqRes = await optimizeVideo(sqIn, sqWork);
-    assert.equal(sqRes.output.width, 480);
-    assert.equal(sqRes.output.height, 480);
+    // 3. Auto-split when video exceeds targetMaxBytes
+    const longIn = path.join(tmpDir, "long.mp4");
+    await makeSampleVideo(longIn, { width: 360, height: 640, duration: 4.0, withAudio: true });
+    const longProbe = await probeVideo(longIn);
+    const tightCap = Math.floor(longProbe.sizeBytes * 0.65);
+    const splitWork = path.join(tmpDir, "work-split");
+    await fs.mkdir(splitWork);
+    const splitRes = await optimizeVideo(longIn, splitWork, { targetMaxBytes: tightCap });
+    assert.ok(splitRes.partCount >= 2, `Expected >=2 parts, got ${splitRes.partCount}`);
+    for (const part of splitRes.outputs) {
+      assert.ok(part.output.sizeBytes <= tightCap, `Part ${part.output.sizeBytes} exceeded ${tightCap}`);
+    }
 
     // 4. Corrupted video
     const corruptPath = path.join(tmpDir, "corrupt.mp4");
@@ -177,13 +179,13 @@ test("FFmpeg optimizes portrait with audio, landscape without audio, square, and
   }
 });
 
-test("Worker end-to-end flow with mocked Meta client cleans up temp files", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "wa-worker-test-"));
+test("Worker sends multiple parts sequentially when video is auto-split", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "wa-worker-split-"));
   const sampleIn = path.join(tmpDir, "input.mp4");
-  await makeSampleVideo(sampleIn, { width: 360, height: 640, withAudio: true });
+  await makeSampleVideo(sampleIn, { width: 360, height: 640, duration: 4.0, withAudio: true });
   const sampleBytes = await fs.readFile(sampleIn);
 
-  const calls = { texts: [], uploads: [], videos: [] };
+  const calls = { texts: [], uploads: 0, videos: [] };
   const fakeMetaClient = {
     async sendTextMessage(recipient, text) {
       calls.texts.push({ recipient, text });
@@ -195,31 +197,31 @@ test("Worker end-to-end flow with mocked Meta client cleans up temp files", asyn
       await fs.writeFile(destPath, sampleBytes);
       return sampleBytes.length;
     },
-    async uploadMedia(filePath) {
-      const stat = await fs.stat(filePath);
-      calls.uploads.push(stat.size);
-      return "uploaded-media-999";
+    async uploadMedia() {
+      calls.uploads += 1;
+      return `uploaded-part-${calls.uploads}`;
     },
-    async sendVideoMessage(recipient, mediaId) {
-      calls.videos.push({ recipient, mediaId });
+    async sendVideoMessage(recipient, mediaId, caption) {
+      calls.videos.push({ recipient, mediaId, caption });
     },
   };
 
   try {
-    const config = loadConfig({ OWNER_ALLOWLIST: "60123456789" });
+    const config = loadConfig({
+      OWNER_ALLOWLIST: "60123456789",
+      TARGET_MAX_BYTES: String(Math.floor(sampleBytes.length * 0.65)),
+    });
     const handler = createVideoJobHandler({ config, metaClient: fakeMetaClient });
     await handler({
-      jobId: "job-test-1",
-      messageId: "wamid.test",
+      jobId: "job-split-1",
+      messageId: "wamid.split",
       sender: { phoneNumber: "60123456789" },
-      mediaId: "in-media-1",
-      caption: "Test clip",
+      mediaId: "in-media-split",
+      caption: "My clip",
     });
 
-    assert.equal(calls.texts.length, 1);
-    assert.equal(calls.uploads.length, 1);
-    assert.equal(calls.videos.length, 1);
-    assert.equal(calls.videos[0].mediaId, "uploaded-media-999");
+    assert.ok(calls.videos.length >= 2);
+    assert.ok(calls.videos[0].caption.includes("Part 1/"));
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

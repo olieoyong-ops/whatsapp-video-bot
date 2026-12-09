@@ -66,7 +66,7 @@ export async function probeVideo(filePath, timeoutMs = 30_000) {
   };
 }
 
-function isAlreadyWhatsappOptimal(probe, targetMaxBytes) {
+function isAlreadyWhatsappOptimal(probe) {
   const isMp4 = probe.container.includes("mp4");
   const isH264Safe =
     probe.videoCodec === "h264" &&
@@ -75,14 +75,15 @@ function isAlreadyWhatsappOptimal(probe, targetMaxBytes) {
       probe.videoProfile.toLowerCase().includes("baseline")) &&
     probe.pixFmt === "yuv420p";
   const isAudioSafe = !probe.hasAudio || probe.audioCodec === "aac";
-  return isMp4 && isH264Safe && isAudioSafe && probe.sizeBytes <= targetMaxBytes;
+  return isMp4 && isH264Safe && isAudioSafe;
 }
 
-function buildEncodeArgs(inputPath, outputPath, probe, attempt) {
-  const args = ["-y", "-i", inputPath];
-
-  // Video codec: H.264 Main without B-frames for Android + iOS WhatsApp compatibility
-  args.push(
+function buildEncodeArgs(inputPath, outputPath, probe, crf, preset = "medium") {
+  const gop = Math.max(15, Math.round(probe.fps || 30));
+  const args = [
+    "-y",
+    "-i",
+    inputPath,
     "-c:v",
     "libx264",
     "-profile:v",
@@ -91,35 +92,64 @@ function buildEncodeArgs(inputPath, outputPath, probe, attempt) {
     "0",
     "-pix_fmt",
     "yuv420p",
+    "-g",
+    String(gop),
+    "-keyint_min",
+    String(gop),
+    "-sc_threshold",
+    "0",
     "-preset",
-    attempt.preset,
+    preset,
     "-crf",
-    String(attempt.crf)
-  );
-
-  // Optional downscale only as a later fallback; never upscale
-  if (attempt.maxEdge) {
-    const maxDim = Math.max(probe.width, probe.height);
-    if (maxDim > attempt.maxEdge) {
-      args.push(
-        "-vf",
-        `scale='if(gte(iw,ih),min(${attempt.maxEdge},iw),-2)':'if(gte(iw,ih),-2,min(${attempt.maxEdge},ih))'`
-      );
-    }
-  }
-
-  if (attempt.maxFps && probe.fps > attempt.maxFps) {
-    args.push("-r", String(attempt.maxFps));
-  }
+    String(crf),
+  ];
 
   if (probe.hasAudio) {
-    args.push("-c:a", "aac", "-b:a", attempt.audioBitrate, "-ac", "2");
+    args.push("-c:a", "aac", "-b:a", "128k", "-ac", "2");
   } else {
     args.push("-an");
   }
 
   args.push("-movflags", "+faststart", outputPath);
   return args;
+}
+
+async function splitVideoIntoParts(sourceMp4, workDir, segmentSeconds, ffmpegTimeoutMs) {
+  const splitDir = path.join(workDir, `split-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  await fs.mkdir(splitDir, { recursive: true });
+  const pattern = path.join(splitDir, "part_%03d.mp4");
+
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-i",
+      sourceMp4,
+      "-c",
+      "copy",
+      "-map",
+      "0",
+      "-f",
+      "segment",
+      "-segment_time",
+      String(segmentSeconds),
+      "-reset_timestamps",
+      "1",
+      "-segment_format_options",
+      "movflags=+faststart",
+      pattern,
+    ],
+    { timeout: ffmpegTimeoutMs, maxBuffer: 10 * 1024 * 1024 }
+  );
+
+  const files = (await fs.readdir(splitDir)).filter((f) => f.endsWith(".mp4")).sort();
+  const parts = [];
+  for (const file of files) {
+    const fullPath = path.join(splitDir, file);
+    const probe = await probeVideo(fullPath);
+    parts.push({ outputPath: fullPath, output: probe });
+  }
+  return parts;
 }
 
 export async function optimizeVideo(inputPath, workDir, options = {}) {
@@ -135,46 +165,75 @@ export async function optimizeVideo(inputPath, workDir, options = {}) {
     );
   }
 
-  const outputPath = path.join(workDir, "optimized.mp4");
+  const masterPath = path.join(workDir, "optimized.mp4");
 
-  if (isAlreadyWhatsappOptimal(source, targetMaxBytes)) {
+  // 1. Produce a single high-quality WhatsApp-compatible master MP4 first
+  let strategy = "crf-20";
+  if (isAlreadyWhatsappOptimal(source) && source.sizeBytes <= targetMaxBytes) {
     await execFileAsync(
       "ffmpeg",
-      ["-y", "-i", inputPath, "-c", "copy", "-movflags", "+faststart", outputPath],
+      ["-y", "-i", inputPath, "-c", "copy", "-movflags", "+faststart", masterPath],
       { timeout: ffmpegTimeoutMs }
     );
-    const validated = await probeVideo(outputPath);
-    if (validated.sizeBytes <= targetMaxBytes) {
-      return { outputPath, source, output: validated, strategy: "fast-path-remux", attempt: 0 };
-    }
+    strategy = "fast-path-remux";
+  } else {
+    const args = buildEncodeArgs(inputPath, masterPath, source, 20, options.preset || "medium");
+    await execFileAsync("ffmpeg", args, { timeout: ffmpegTimeoutMs, maxBuffer: 10 * 1024 * 1024 });
   }
 
-  const ladder = [
-    { crf: 20, preset: options.preset || "medium", audioBitrate: "128k", maxEdge: null, maxFps: null },
-    { crf: 24, preset: options.preset || "medium", audioBitrate: "128k", maxEdge: null, maxFps: null },
-    { crf: 28, preset: "fast", audioBitrate: "96k", maxEdge: 1280, maxFps: 30 },
-    { crf: 31, preset: "fast", audioBitrate: "64k", maxEdge: 720, maxFps: 24 },
-  ];
+  let masterProbe = await probeVideo(masterPath);
 
-  let lastProbe = null;
-  for (let i = 0; i < ladder.length; i++) {
-    const attempt = ladder[i];
-    const args = buildEncodeArgs(inputPath, outputPath, source, attempt);
-    await execFileAsync("ffmpeg", args, { timeout: ffmpegTimeoutMs, maxBuffer: 10 * 1024 * 1024 });
-    lastProbe = await probeVideo(outputPath);
-    if (lastProbe.sizeBytes > 0 && lastProbe.sizeBytes <= targetMaxBytes) {
+  // 2. If already under targetMaxBytes, return as a single video
+  if (masterProbe.sizeBytes <= targetMaxBytes) {
+    return {
+      outputPath: masterPath,
+      output: masterProbe,
+      outputs: [{ outputPath: masterPath, output: masterProbe }],
+      source,
+      strategy,
+      partCount: 1,
+    };
+  }
+
+  // 3. If slightly over (within 15%), try one clean CRF 23 pass before splitting
+  if (masterProbe.sizeBytes <= targetMaxBytes * 1.15) {
+    const args23 = buildEncodeArgs(inputPath, masterPath, source, 23, options.preset || "medium");
+    await execFileAsync("ffmpeg", args23, { timeout: ffmpegTimeoutMs, maxBuffer: 10 * 1024 * 1024 });
+    masterProbe = await probeVideo(masterPath);
+    if (masterProbe.sizeBytes <= targetMaxBytes) {
       return {
-        outputPath,
+        outputPath: masterPath,
+        output: masterProbe,
+        outputs: [{ outputPath: masterPath, output: masterProbe }],
         source,
-        output: lastProbe,
-        strategy: `crf-${attempt.crf}`,
-        attempt: i + 1,
+        strategy: "crf-23",
+        partCount: 1,
       };
     }
   }
 
+  // 4. Auto-split into HD parts so every segment fits safely under targetMaxBytes
+  const safetyBudget = targetMaxBytes * 0.85;
+  let estimatedParts = Math.max(2, Math.ceil(masterProbe.sizeBytes / safetyBudget));
+  for (let retry = 0; retry < 3; retry++) {
+    const segmentSeconds = Math.max(1, Math.floor(masterProbe.durationSeconds / estimatedParts));
+    const parts = await splitVideoIntoParts(masterPath, workDir, segmentSeconds, ffmpegTimeoutMs);
+    const allFit = parts.length > 0 && parts.every((p) => p.output.sizeBytes <= targetMaxBytes);
+    if (allFit) {
+      return {
+        outputPath: parts[0].outputPath,
+        output: parts[0].output,
+        outputs: parts,
+        source,
+        strategy: `${strategy}-split-${parts.length}`,
+        partCount: parts.length,
+      };
+    }
+    estimatedParts += Math.max(1, Math.ceil(estimatedParts * 0.5));
+  }
+
   throw new VideoProcessingError(
-    `Output size ${lastProbe?.sizeBytes} exceeds target ${targetMaxBytes}`,
-    "This video cannot be compressed under WhatsApp's 16 MB limit without severe quality loss. Try trimming it into a shorter clip first."
+    `Could not split video into parts under ${targetMaxBytes} bytes`,
+    "This video could not be split into small enough parts for WhatsApp. Try sending a shorter clip."
   );
 }

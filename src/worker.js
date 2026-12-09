@@ -35,15 +35,34 @@ export function createVideoJobHandler({ config, metaClient }) {
         ffmpegTimeoutMs: config.ffmpegTimeoutMs,
       });
 
-      const uploadedMediaId = await metaClient.uploadMedia(result.outputPath, "video/mp4");
-      const summaryCaption = job.caption ? job.caption : undefined;
-      await metaClient.sendVideoMessage(job.sender, uploadedMediaId, summaryCaption);
+      const parts = result.outputs;
+      if (parts.length > 1) {
+        await metaClient
+          .sendTextMessage(
+            job.sender,
+            `Video is large, so I split it into ${parts.length} HD parts under WhatsApp's 16 MB limit:`
+          )
+          .catch((err) => logger.warn("Split notice failed", { jobId: job.jobId, error: err.message }));
+      }
+
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        const uploadedMediaId = await metaClient.uploadMedia(part.outputPath, "video/mp4");
+        let caption;
+        if (parts.length > 1) {
+          caption = i === 0 && job.caption ? `Part ${i + 1}/${parts.length} — ${job.caption}` : `Part ${i + 1}/${parts.length}`;
+        } else if (job.caption) {
+          caption = job.caption;
+        }
+        await metaClient.sendVideoMessage(job.sender, uploadedMediaId, caption);
+      }
 
       logger.info("Completed video job", {
         jobId: job.jobId,
         strategy: result.strategy,
+        partCount: parts.length,
         inputBytes,
-        outputBytes: result.output.sizeBytes,
+        outputBytes: parts.reduce((sum, p) => sum + p.output.sizeBytes, 0),
         durationMs: Date.now() - startMs,
       });
     } catch (err) {
